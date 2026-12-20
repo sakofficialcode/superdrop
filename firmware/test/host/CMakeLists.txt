@@ -19,6 +19,7 @@ enable_testing()
 
 add_executable( base_tests 
     test_vec3.cpp
+    test_quat.cpp
 )
 target_include_directories(base_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../components)
 target_link_libraries(base_tests GTest::gtest_main)
