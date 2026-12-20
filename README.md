@@ -3,14 +3,14 @@
 **FreeRTOS flight-computer firmware for autonomous package-delivery drones.**
 
 ![Status](https://img.shields.io/badge/status-in%20development-orange)
-![Platform](https://img.shields.io/badge/platform-ESP32--S3-blue)
+![Platform](https://img.shields.io/badge/platform-STM32G4-blue)
 ![RTOS](https://img.shields.io/badge/RTOS-FreeRTOS-green)
 
-Superdrop is flight-computer firmware for a small package-delivery drone. It's built on FreeRTOS through ESP-IDF and targets the ESP32-S3.
+Superdrop is flight-computer firmware for a small package-delivery drone, written in C++ on FreeRTOS. An STM32G474 on the flight board runs sensor fusion, control and the delivery logic. A second STM32 on the payload board holds and releases the package, and the two communicate over CAN.
 
-The firmware does its own flight control, with sensor fusion, PID loops and motor output running on one core. The other core runs the delivery state machine and talks to a ground service over WiFi using MQTT. The ground service assigns delivery jobs, shows the drone's position on a map, and hosts firmware updates.
+A pilot's transmitter and a ground laptop share one ExpressLRS radio link to the drone. It carries stick inputs, telemetry and commands as MAVLink. A dispatch service on the laptop assigns delivery jobs and shows the drone's position on a map.
 
-In active development, follow [roadmap](#roadmap) for implementation status.
+In active development. The sections below describe the target design, and the [roadmap](#roadmap) shows what is finished.
 
 ## Contents
 
@@ -18,57 +18,63 @@ In active development, follow [roadmap](#roadmap) for implementation status.
 - [Architecture](#architecture)
 - [Mission state machine](#mission-state-machine)
 - [Hardware](#hardware)
+- [CAN bus](#can-bus)
+- [Ground link](#ground-link)
 - [Repository layout](#repository-layout)
-- [Getting started](#getting-started)
-- [Ground link (MQTT)](#ground-link-mqtt)
+- [Running the tests](#running-the-tests)
 - [Design notes](#design-notes)
 - [Roadmap](#roadmap)
 
 ## Features
 
 - Cascaded angle and rate PID control at 500 Hz, with motor mixing and DShot motor output
-- Orientation estimation with a Mahony filter, and an extended Kalman filter for position and velocity using IMU, barometer and GPS data
+- Orientation estimation with a Mahony filter, and an extended Kalman filter for position and velocity using IMU, barometer, compass and GPS data
 - Position and altitude hold, with the drone holding position and then landing if the mission side stops sending setpoints
 - A delivery state machine (takeoff, cruise, descent, payload release, return), with return-to-home on link loss, low battery or leaving the geofence
-- Telemetry and commands over MQTT
-- OTA firmware updates from GitHub Releases
+- Manual flight from the transmitter that works without GPS, the position controller or the mission code
+- A CAN payload board that confirms the package has left, and keeps it locked if it loses contact with the flight board
+- Range checks that compare the energy a delivery needs with what the battery has left, before accepting a job and during the flight
+- Flight logs on a microSD card, recorded at the full control rate
 - Watchdog, battery monitoring, and per-task stack and CPU usage
-- A PC simulator that runs the control and mission code against a quadcopter physics model
+- Software-in-the-loop testing that runs the control and mission code inside [gym-pybullet-drones](https://github.com/utiasDSL/gym-pybullet-drones)
+- A Gymnasium environment on the same simulator for training a residual RL policy that corrects the attitude PID when the payload is released, with PID as the fallback
 
 ## Architecture
 
-The firmware is an ESP-IDF project split across the ESP32-S3's two cores. Core 1 runs everything needed to keep the drone in the air: sensor reads, state estimation and the control loops. Core 0 runs the mission logic, communication and monitoring, alongside ESP-IDF's WiFi stack. Nothing on core 1 blocks on data from core 0, so if the mission side stalls, the flight side can still hold position and land.
+The flight board runs everything on one core, so FreeRTOS priorities decide what gets the CPU. `flight_control` has the highest priority and preempts every other task. It never waits on data from them, so if the mission or telemetry code stalls, the drone can still hold its attitude and respond to the pilot.
 
-### Flight side (core 1)
+### Flight board tasks
 
-| Task | Rate | Priority | Responsibility |
-|---|---|---|---|
-| `flight_control` | 500 Hz | Highest | Read IMU, filter gyro, update orientation, run angle and rate PID, mix and output to motors |
-| `nav` | 50 Hz | High | EKF for position and velocity; position and altitude controllers that produce attitude and thrust setpoints |
-| `baro` | 50 Hz | Medium | Read pressure, compute altitude |
-| `gps` | 5–10 Hz | Medium | Parse GPS fixes from UART |
+In order of priority, highest first:
 
-### Mission side (core 0)
-
-| Task | Rate | Priority | Responsibility |
-|---|---|---|---|
-| `mission` | 10 Hz + events | Medium | Delivery state machine, failsafes, position setpoints for `nav` |
-| `command` | On message | Medium | Validate incoming commands, forward to `mission` |
-| `telemetry` | 10 Hz | Low | Publish state over MQTT |
-| `health` | 1 Hz | Low | Battery, watchdog, stack and CPU monitoring |
+| Task | Rate | Responsibility |
+|---|---|---|
+| `flight_control` | 500 Hz | Read IMU, filter gyro, update orientation, run angle and rate PID, mix and output to motors; apply the kill switch and flight mode |
+| `link` | On receive | Parse MAVLink from the radio, write stick setpoints, forward commands, detect link loss |
+| `nav` | 50 Hz | EKF for position and velocity; position and altitude controllers that produce attitude and thrust setpoints |
+| `sensors` | 50 Hz | Read the barometer and compass |
+| `gps` | 10 Hz | Parse position and velocity from the GPS receiver |
+| `payload` | On receive | Exchange DroneCAN messages with the payload board and monitor that it is alive |
+| `mission` | 10 Hz + events | Delivery state machine, failsafes, range checks, position setpoints for `nav` |
+| `telemetry` | 10 Hz | Send state to the ground over MAVLink |
+| `health` | 1 Hz | Battery, watchdog, stack and CPU monitoring |
+| `logger` | Background | Write the flight log to the microSD card |
 
 ### Data between tasks
 
 | From → to | Data | Mechanism |
 |---|---|---|
 | IMU interrupt → `flight_control` | New sample ready | Direct task notification |
+| `link` → `flight_control` | Stick positions, arm, flight mode, kill | Mailbox |
 | `flight_control` → `nav` | Orientation and averaged acceleration (50 Hz) | Queue |
-| `baro`, `gps` → `nav` | Measurements | Queue |
+| `sensors`, `gps`, `payload` → `nav` | Altitude, heading, position and height above ground | Queue |
 | `nav` → `flight_control` | Attitude and thrust setpoint | Mailbox |
 | `mission` → `nav` | Position setpoint, resent every cycle | Mailbox |
-| `command` → `mission` | Validated commands | Queue |
-| `health` → `mission` | Low battery, sensor faults | Event group |
+| `link` → `mission` | Delivery jobs and commands | Queue |
+| `mission` ↔ `payload` | Release request, release result | Queue |
+| `health`, `link`, `payload` → `mission` | Low battery, link loss, sensor and payload faults | Event group |
 | `nav`, `mission` → `telemetry` | Latest state | Mailbox |
+| `flight_control` → `logger` | Sensor samples and control outputs (500 Hz) | Stream buffer |
 
 A mailbox here is a one-item queue written with `xQueueOverwrite` and read with `xQueuePeek`, so the reader always gets the latest value without waiting.
 
@@ -78,12 +84,12 @@ A mailbox here is a one-item queue written with `xQueueOverwrite` and read with 
 stateDiagram-v2
     [*] --> Idle
     Idle --> Preflight: job received
-    Preflight --> Idle: checks failed
+    Preflight --> Idle: checks failed or out of range
     Preflight --> Takeoff: checks passed
     Takeoff --> Cruise: target altitude reached
     Cruise --> Descend: over drop point
     Descend --> Release: at drop height
-    Release --> RTH: payload released
+    Release --> RTH: release confirmed or timed out
     state "Return to home" as RTH
     RTH --> Land: over home
     Land --> Idle: landed
@@ -93,91 +99,133 @@ stateDiagram-v2
     Takeoff --> Land: abort
 ```
 
+The pilot can switch to manual flight or position hold from any state, which takes control away from the mission.
+
 ## Hardware
+
+Development starts on a NUCLEO-F401RE, which has the same Cortex-M4F core but no CAN. The parts below are the target design.
+
+### Flight board
 
 | Part | Role | Interface |
 |---|---|---|
-| ESP32-S3-DevKitC-1 | Flight computer, WiFi | — |
-| ICM-42688-P breakout | 6-axis IMU | SPI + interrupt pin |
-| BMP390 breakout | Barometer | I²C |
-| u-blox M10 GPS module | Position | UART |
-| Quadcopter frame, 4 brushless motors, 4-in-1 ESC | Airframe and propulsion | DShot (RMT) |
-| LiPo battery | Power; voltage read for battery monitoring | ADC (voltage divider) |
-| Micro servo (SG90 or similar) | Payload release | PWM (LEDC) |
+| STM32G474RET6 | Flight computer | — |
+| ST LSM6DSV16X | Gyroscope and accelerometer | SPI3 + interrupt pin |
+| Bosch BMP390 | Barometer | I2C1 |
+| MEMSIC MMC5983MA, on a mast | Compass | I2C2 |
+| u-blox MAX-M10S, with an active antenna on the mast | GPS | USART3 |
+| RadioMaster RP3 V2 (ExpressLRS) | Radio receiver | USART1, 460800 baud |
+| TI TCAN3413 | CAN transceiver | FDCAN1 |
+| microSD card | Flight log | SPI2 |
+
+### Payload board
+
+| Part | Role | Interface |
+|---|---|---|
+| STM32G431KBT6 | Payload controller | — |
+| TI TCAN3413 | CAN transceiver | FDCAN1 |
+| MG90S servo | Package release | PWM (TIM3) |
+| Omron D2F lever microswitch | Detects that the package has left | GPIO |
+| Benewake TFmini Plus | Height above ground | USART1 |
+
+### Power and airframe
+
+| Part | Role |
+|---|---|
+| 500 mm quadcopter frame, 2216 920 KV motors, 10×4.5 in propellers, 20 A ESCs | Airframe and propulsion, driven with DShot (TIM3) |
+| 4S2P lithium-ion pack, 9 Ah | Battery |
+| Holybro PM02D power module (TI INA228) | 5.2 V supply, battery voltage and current over I2C2 |
+
+The airframe is sized for a 500 g package and an estimated 18 minutes of hover while carrying it.
+
+## CAN bus
+
+The flight and payload boards exchange [DroneCAN](https://dronecan.github.io/) messages at 1 Mbit/s.
+
+| Message | Direction | Rate |
+|---|---|---|
+| `protocol.NodeStatus` | Both | 1 Hz |
+| `equipment.hardpoint.Command` | Flight → payload | While holding or releasing |
+| `equipment.hardpoint.Status` | Payload → flight | 10 Hz |
+| `equipment.range_sensor.Measurement` | Payload → flight | 50 Hz |
+
+`mission` leaves the Release state when the payload board reports that the package has left. If that report doesn't arrive in time, the drone returns home and flags the delivery as failed.
+
+## Ground link
+
+ExpressLRS runs in MAVLink mode, which carries the transmitter's stick channels and two-way MAVLink over the same 2.4 GHz link.
+
+| Data | Direction | Rate |
+|---|---|---|
+| Stick channels, arm, flight mode, kill | Transmitter → drone | Continuous |
+| Delivery job, as a MAVLink mission | Laptop → drone | Per job |
+| Abort, return home | Laptop → drone | On demand |
+| `ATTITUDE` | Drone → ground | 10 Hz |
+| `GLOBAL_POSITION_INT` | Drone → ground | 5 Hz |
+| `GPS_RAW_INT`, `SYS_STATUS`, `HEARTBEAT` | Drone → ground | 1 Hz |
+| `STATUSTEXT` | Drone → ground | On state changes, failsafes and errors |
+
+On the laptop, a gateway passes this data to the dispatch service and dashboard over MQTT.
 
 ## Repository layout
 
 ```text
 superdrop/
-├── firmware/                 # ESP-IDF project
-│   ├── main/                 # app_main, task creation
+├── firmware/
 │   ├── components/
-│   │   ├── drivers/          # IMU, barometer, GPS, motors, servo
+│   │   ├── math/             # vectors and quaternions (hardware-independent)
 │   │   ├── fusion/           # orientation filter + EKF (hardware-independent)
 │   │   ├── control/          # PID loops, motor mixing (hardware-independent)
-│   │   ├── mission/          # delivery state machine (hardware-independent)
-│   │   └── comms/            # WiFi, MQTT, OTA
+│   │   ├── mission/          # delivery state machine, range checks (hardware-independent)
+│   │   ├── comms/            # MAVLink link, DroneCAN messages, payload logic (hardware-independent)
+│   │   └── drivers/          # IMU, barometer, compass, GPS, CAN, motors, servo, laser
+│   ├── app/                  # FreeRTOS tasks for the flight and payload boards
+│   ├── bsp/                  # startup code, clock and pin setup for each board
 │   └── test/host/            # unit tests that run on a PC
-├── ground/                   # MQTT broker, dispatch service, dashboard
-├── sim/                      # quadcopter physics model that runs the firmware logic on a PC
+├── ground/                   # MAVLink gateway, MQTT broker, dispatch service, dashboard
+├── sim/                      # gym-pybullet-drones bridge to the firmware code, SIL tests, Gymnasium env for RL
 ├── docs/                     # design notes, wiring, measurements
 └── .github/workflows/        # CI/CD
 ```
 
-## Getting started
+## Running the tests
 
-### Prerequisites
-
-- [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/get-started/) v5 or later
-- Docker, for the ground stack
-- Python 3.11+, for the simulator
-
-### Build and flash the firmware
+The hardware-independent components build and run on a PC with CMake and a C++17 compiler:
 
 ```sh
-cd firmware
-idf.py set-target esp32s3
-idf.py menuconfig              # Superdrop → WiFi credentials, MQTT broker URI
-idf.py build
-idf.py -p <PORT> flash monitor # e.g. COM3 on Windows, /dev/ttyUSB0 on Linux
+cmake -S firmware/test/host -B firmware/build/host
+cmake --build firmware/build/host
+ctest --test-dir firmware/build/host --output-on-failure
 ```
 
-### Run the ground stack
-
-```sh
-cd ground
-docker compose up
-```
-
-## Ground link (MQTT)
-
-Payloads are JSON. `{id}` is the drone's ID, set in `menuconfig`.
-
-| Topic | Direction | Content |
-|---|---|---|
-| `superdrop/{id}/telemetry` | Drone → ground | Position, orientation, battery, mission state (10 Hz) |
-| `superdrop/{id}/status` | Drone → ground | `online` / `offline` (retained; `offline` set as last will) |
-| `superdrop/{id}/cmd` | Ground → drone | Dispatch job, abort, return home |
-| `superdrop/{id}/event` | Drone → ground | State transitions, failsafe triggers, errors |
+With Visual Studio, add `--config Debug` to the build command and `-C Debug` to `ctest`.
 
 ## Design notes
 
-- Flight tasks are pinned to core 1 and everything else to core 0. ESP-IDF runs the WiFi task on core 0 by default, so this keeps network activity from adding jitter to the control loop.
 - Reading the IMU, updating the orientation filter, running the PID loops and writing the motor outputs all happen in `flight_control`, once per IMU sample. These steps always run back to back, so splitting them into separate tasks would only add a context switch and a queue handoff to every cycle.
 - The IMU interrupt wakes `flight_control` with a direct task notification rather than a semaphore. Only one task ever waits on it, so a notification is enough and costs less.
 - Setpoints and state go through mailboxes instead of mutex-protected structs. `flight_control` reads its setpoint with `xQueuePeek` and never waits, and there's no mutex for a lower-priority task to hold while it runs.
+- Stick inputs go from `link` straight to `flight_control`, which checks the flight mode and kill switch itself. Manual flight keeps working if `nav` or `mission` fails.
 - `mission` resends the position setpoint every cycle. If `nav` goes 1 s without one, it holds position; after 5 s it starts a landing.
-- The fusion, control and mission components don't call ESP-IDF directly, so they can be unit-tested on a PC and run inside the simulator.
-- Flight tasks are created with `xTaskCreateStaticPinnedToCore`, so their stacks are allocated at build time rather than from the heap.
-- MQTT is used instead of raw UDP mainly for retained messages and last-will, which give online/offline status without extra code, and QoS 1 for command delivery.
+- The math, fusion, control, mission and comms components don't include STM32 or FreeRTOS headers, so they can be unit-tested on a PC and run inside the simulator. CAN frames pass through a small send/receive interface, and the tests replace it with a simulated bus that can drop, delay and reorder them.
+- Tasks are created with `xTaskCreateStatic`, so their stacks are allocated at build time rather than from the heap.
+- The payload board is separate because the release mechanism sits under the airframe at the end of a cable, next to a servo that causes electrical noise. CAN's differential signalling tolerates that noise. The laser is on the same board because it also has to face the ground.
+- The compass is on a mast with the GPS antenna because the motor and battery currents near the flight board would distort its readings.
+- Sharing one radio link between the sticks and telemetry means both are lost together. `link` runs its own timeout on stick messages, and the response depends on the flight mode: an autonomous flight returns home, and a manual flight holds position and lands.
+- Physics comes from gym-pybullet-drones rather than a custom model. The `control` and `fusion` components are compiled into a shared library and called from Python, so software-in-the-loop tests and RL training both run the same code that flies the drone. The bridge adds what the drone sees and the stock simulator doesn't: IMU noise and bias, sensor latency, battery sag and the 500 Hz / 50 Hz loop rates. The vehicle model uses the quad's measured mass and inertia, each training episode randomizes mass, inertia, motor constants and latency, and payload release changes the mass mid-flight.
+- The RL policy is residual: it adds a correction to the attitude PID output instead of replacing the controller. Payload release is the target case, since the sudden mass change is a disturbance that a fixed-gain PID handles poorly. If the policy's output leaves a fixed envelope, `flight_control` drops it and runs PID alone.
 
 ## Roadmap
 
-- [ ] Phase 0: ESP-IDF project, WiFi connection
-- [ ] Phase 1: IMU driver and orientation filter in `flight_control`, streamed to a laptop; `health` task
-- [ ] Phase 2: PID loops and motor mixing, tested in the simulator, then tuned one axis at a time on a test rig; CI running the unit tests
-- [ ] Phase 3: First flights on a brushed micro quad with attitude hold
-- [ ] Phase 4: MQTT telemetry and commands, ground dashboard
-- [ ] Phase 5: Barometer, GPS, EKF and position hold; outdoor flights on the full-size frame
-- [ ] Phase 6: Mission state machine, payload release and full delivery runs
-- [ ] Phase 7: OTA updates from GitHub Releases, hosted ground stack
+- [ ] Phase 1: Orientation filter, PID loops and motor mixing as a C++ library, with unit tests running in CI
+- [ ] Phase 2: FreeRTOS on the NUCLEO-F401RE, running the library in a 500 Hz `flight_control` task with measured jitter and execution time
+- [ ] Phase 3: DroneCAN messages and payload release logic, tested on a PC over a simulated bus
+- [ ] Phase 4: Firmware bridge into gym-pybullet-drones; EKF, position hold and the mission state machine flying full deliveries in simulation
+- [ ] Phase 4b: Randomized vehicle parameters and a payload-release scenario; PPO baseline for the residual policy, compared with PID alone
+- [ ] Phase 5: STM32G474 and STM32G431 boards exchanging DroneCAN messages, with bus fault tests; IMU, barometer, compass and GPS drivers; microSD logging
+- [ ] Phase 6: DShot output and ExpressLRS link, PID tuning one axis at a time on a test rig, then first manual flights
+- [ ] Phase 7: EKF and position hold on real sensors, outdoor flights, MAVLink telemetry and the ground dashboard
+- [ ] Phase 7b: System identification from flight logs, replaying real flights in the simulator; residual policy running on the STM32G474 behind the PID fallback, with inference time measured against the 2 ms loop budget
+- [ ] Phase 8: Payload release and full delivery runs
+- [ ] Phase 9: Custom payload and flight PCBs
+- [ ] Phase 10: LTE link for flights beyond radio range
