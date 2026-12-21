@@ -28,7 +28,7 @@ In active development. The sections below describe the target design, and the [r
 ## Features
 
 - Cascaded angle and rate PID control at 500 Hz, with motor mixing and DShot motor output
-- Orientation estimation with a Mahony filter, and an extended Kalman filter for position and velocity using IMU, barometer, compass and GPS data
+- State estimation with PX4's EKF2, which estimates attitude, velocity, position and sensor biases from IMU, barometer, compass, GPS and rangefinder data
 - Position and altitude hold, with the drone holding position and then landing if the mission side stops sending setpoints
 - A delivery state machine (takeoff, cruise, descent, payload release, return), with return-to-home on link loss, low battery or leaving the geofence
 - Manual flight from the transmitter that works without GPS, the position controller or the mission code
@@ -49,9 +49,9 @@ In order of priority, highest first:
 
 | Task | Rate | Responsibility |
 |---|---|---|
-| `flight_control` | 500 Hz | Read IMU, filter gyro, update orientation, run angle and rate PID, mix and output to motors; apply the kill switch and flight mode |
+| `flight_control` | 500 Hz | Read IMU, filter gyro, propagate attitude between EKF updates, run angle and rate PID, mix and output to motors; apply the kill switch and flight mode |
 | `link` | On receive | Parse MAVLink from the radio, write stick setpoints, forward commands, detect link loss |
-| `nav` | 50 Hz | EKF for position and velocity; position and altitude controllers that produce attitude and thrust setpoints |
+| `nav` | 100 Hz | PX4's EKF2 for attitude, velocity, position and sensor biases; position and altitude controllers that produce attitude and thrust setpoints |
 | `sensors` | 50 Hz | Read the barometer and compass |
 | `gps` | 10 Hz | Parse position and velocity from the GPS receiver |
 | `payload` | On receive | Exchange DroneCAN messages with the payload board and monitor that it is alive |
@@ -66,9 +66,10 @@ In order of priority, highest first:
 |---|---|---|
 | IMU interrupt → `flight_control` | New sample ready | Direct task notification |
 | `link` → `flight_control` | Stick positions, arm, flight mode, kill | Mailbox |
-| `flight_control` → `nav` | Orientation and averaged acceleration (50 Hz) | Queue |
+| `flight_control` → `nav` | IMU samples as delta angles and delta velocities (500 Hz) | Queue |
 | `sensors`, `gps`, `payload` → `nav` | Altitude, heading, position and height above ground | Queue |
 | `nav` → `flight_control` | Attitude and thrust setpoint | Mailbox |
+| `nav` → `flight_control` | Attitude estimate and gyro bias | Mailbox |
 | `mission` → `nav` | Position setpoint, resent every cycle | Mailbox |
 | `link` → `mission` | Delivery jobs and commands | Queue |
 | `mission` ↔ `payload` | Release request, release result | Queue |
@@ -171,16 +172,19 @@ On the laptop, a gateway passes this data to the dispatch service and dashboard 
 
 ```text
 superdrop/
+├── CMakeLists.txt            # PC build: host tests and ground tools
 ├── firmware/
 │   ├── components/
+│   │   ├── hal/              # bus interfaces (I2C, later SPI, UART, CAN) that drivers are written against
 │   │   ├── math/             # vectors and quaternions (hardware-independent)
-│   │   ├── fusion/           # orientation filter + EKF (hardware-independent)
+│   │   ├── fusion/           # sensor adapters and settings for EKF2 (hardware-independent)
 │   │   ├── control/          # PID loops, motor mixing (hardware-independent)
 │   │   ├── mission/          # delivery state machine, range checks (hardware-independent)
 │   │   ├── comms/            # MAVLink link, DroneCAN messages, payload logic (hardware-independent)
-│   │   └── drivers/          # IMU, barometer, compass, GPS, CAN, motors, servo, laser
+│   │   └── drivers/          # IMU, barometer, compass, GPS, rangefinder, written against hal/ (hardware-independent)
 │   ├── app/                  # FreeRTOS tasks for the flight and payload boards
-│   ├── bsp/                  # startup code, clock and pin setup for each board
+│   ├── bsp/                  # startup code, clock and pin setup, and each board's hal/ implementations (I2C, FDCAN, DShot, servo PWM)
+│   ├── third_party/px4/      # PX4's EKF2 and the libraries it needs, copied from PX4 v1.18.0
 │   └── test/host/            # unit tests that run on a PC
 ├── ground/                   # MAVLink gateway, MQTT broker, dispatch service, dashboard
 ├── sim/                      # gym-pybullet-drones bridge to the firmware code, SIL tests, Gymnasium env for RL
@@ -190,21 +194,23 @@ superdrop/
 
 ## Running the tests
 
-The hardware-independent components build and run on a PC with CMake and a C++17 compiler:
+The hardware-independent components build and run on a PC with CMake and a C++17 compiler. The `CMakeLists.txt` at the repository root is the PC build:
 
 ```sh
-cmake -S firmware/test/host -B firmware/build/host
-cmake --build firmware/build/host
-ctest --test-dir firmware/build/host --output-on-failure
+cmake -S . -B build/host
+cmake --build build/host
+ctest --test-dir build/host --output-on-failure
 ```
 
 With Visual Studio, add `--config Debug` to the build command and `-C Debug` to `ctest`.
 
 ## Design notes
 
-- Reading the IMU, updating the orientation filter, running the PID loops and writing the motor outputs all happen in `flight_control`, once per IMU sample. These steps always run back to back, so splitting them into separate tasks would only add a context switch and a queue handoff to every cycle.
+- Reading the IMU, propagating the attitude, running the PID loops and writing the motor outputs all happen in `flight_control`, once per IMU sample. These steps always run back to back, so splitting them into separate tasks would only add a context switch and a queue handoff to every cycle.
 - The IMU interrupt wakes `flight_control` with a direct task notification rather than a semaphore. Only one task ever waits on it, so a notification is enough and costs less.
 - Setpoints and state go through mailboxes instead of mutex-protected structs. `flight_control` reads its setpoint with `xQueuePeek` and never waits, and there's no mutex for a lower-priority task to hold while it runs.
+- The estimator is PX4's EKF2, copied unchanged from PX4 v1.18.0 under its BSD licence. It is built with only its barometer, GPS, magnetometer and rangefinder features, and small local headers replace the three message structs it normally gets from PX4's uORB middleware.
+- `nav` runs the EKF rather than `flight_control`, so the filter's 100 Hz update never delays the 500 Hz loop. Between EKF updates, `flight_control` rotates the latest EKF attitude forward using the gyro readings minus the EKF's bias estimate.
 - Stick inputs go from `link` straight to `flight_control`, which checks the flight mode and kill switch itself. Manual flight keeps working if `nav` or `mission` fails.
 - `mission` resends the position setpoint every cycle. If `nav` goes 1 s without one, it holds position; after 5 s it starts a landing.
 - The math, fusion, control, mission and comms components don't include STM32 or FreeRTOS headers, so they can be unit-tested on a PC and run inside the simulator. CAN frames pass through a small send/receive interface, and the tests replace it with a simulated bus that can drop, delay and reorder them.
@@ -212,15 +218,16 @@ With Visual Studio, add `--config Debug` to the build command and `-C Debug` to 
 - The payload board is separate because the release mechanism sits under the airframe at the end of a cable, next to a servo that causes electrical noise. CAN's differential signalling tolerates that noise. The laser is on the same board because it also has to face the ground.
 - The compass is on a mast with the GPS antenna because the motor and battery currents near the flight board would distort its readings.
 - Sharing one radio link between the sticks and telemetry means both are lost together. `link` runs its own timeout on stick messages, and the response depends on the flight mode: an autonomous flight returns home, and a manual flight holds position and lands.
-- Physics comes from gym-pybullet-drones rather than a custom model. The `control` and `fusion` components are compiled into a shared library and called from Python, so software-in-the-loop tests and RL training both run the same code that flies the drone. The bridge adds what the drone sees and the stock simulator doesn't: IMU noise and bias, sensor latency, battery sag and the 500 Hz / 50 Hz loop rates. The vehicle model uses the quad's measured mass and inertia, each training episode randomizes mass, inertia, motor constants and latency, and payload release changes the mass mid-flight.
+- Physics comes from gym-pybullet-drones rather than a custom model. The `control` and `fusion` components are compiled into a shared library and called from Python, so software-in-the-loop tests and RL training both run the same code that flies the drone. The bridge adds what the drone sees and the stock simulator doesn't: IMU noise and bias, sensor latency, battery sag and the 500 Hz / 100 Hz loop rates. The vehicle model uses the quad's measured mass and inertia, each training episode randomizes mass, inertia, motor constants and latency, and payload release changes the mass mid-flight.
 - The RL policy is residual: it adds a correction to the attitude PID output instead of replacing the controller. Payload release is the target case, since the sudden mass change is a disturbance that a fixed-gain PID handles poorly. If the policy's output leaves a fixed envelope, `flight_control` drops it and runs PID alone.
 
 ## Roadmap
 
-- [ ] Phase 1: Orientation filter, PID loops and motor mixing as a C++ library, with unit tests running in CI
+- [ ] Phase 1: Quaternion math, PID loops and motor mixing as a C++ library, with unit tests running in CI
+- [ ] Phase 1b: PX4's EKF2 built on a PC and fed simulated sensor data with known ground truth; flash, RAM and CPU use measured for a Cortex-M4 build
 - [ ] Phase 2: FreeRTOS on the NUCLEO-F401RE, running the library in a 500 Hz `flight_control` task with measured jitter and execution time
 - [ ] Phase 3: DroneCAN messages and payload release logic, tested on a PC over a simulated bus
-- [ ] Phase 4: Firmware bridge into gym-pybullet-drones; EKF, position hold and the mission state machine flying full deliveries in simulation
+- [ ] Phase 4: Firmware bridge into gym-pybullet-drones; position hold and the mission state machine flying full deliveries in simulation, with the EKF in the loop
 - [ ] Phase 4b: Randomized vehicle parameters and a payload-release scenario; PPO baseline for the residual policy, compared with PID alone
 - [ ] Phase 5: STM32G474 and STM32G431 boards exchanging DroneCAN messages, with bus fault tests; IMU, barometer, compass and GPS drivers; microSD logging
 - [ ] Phase 6: DShot output and ExpressLRS link, PID tuning one axis at a time on a test rig, then first manual flights
