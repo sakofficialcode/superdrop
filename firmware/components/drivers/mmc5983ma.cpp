@@ -5,8 +5,8 @@ namespace {
     constexpr uint8_t kAddr = 0x30;
     constexpr uint8_t kProdID = 0x30;
 
-    constexpr float kScale = 16384.0f;
-    constexpr int32_t kOffset = 131072;
+    constexpr float Scale = 16384.0f;
+    constexpr int32_t Offset = 131072;
 
     namespace reg {
         constexpr uint8_t Xout0 = 0x00;
@@ -75,9 +75,9 @@ MMC5983MA::Status MMC5983MA::readMeasurement(measurement& m){
     y = (y << 2) | ((static_cast<uint32_t>(buf[6]) >> 4) & 0x03);
     z = (z << 2) | ((static_cast<uint32_t>(buf[6]) >> 2) & 0x03);
 
-    m.mag.x = (static_cast<int32_t>(x) - kOffset) / kScale;
-    m.mag.y = (static_cast<int32_t>(y) - kOffset) / kScale;
-    m.mag.z = (static_cast<int32_t>(z) - kOffset) / kScale;
+    m.mag.x = (static_cast<int32_t>(x) - Offset) / Scale;
+    m.mag.y = (static_cast<int32_t>(y) - Offset) / Scale;
+    m.mag.z = (static_cast<int32_t>(z) - Offset) / Scale;
 
     return MMC5983MA::Status::Ok;
 }
