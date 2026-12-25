@@ -228,15 +228,22 @@ With Visual Studio, add `--config Debug` to the build command and `-C Debug` to 
 
 - [x] Phase 1: Vector and quaternion math as a C++ library, with unit tests
 - [ ] Phase 2: Bus interfaces and drivers for the compass, barometer, IMU, GPS receiver and rangefinder, tested on a PC against simulated buses
-- [ ] Phase 3: FreeRTOS on the NUCLEO-F401RE, with ST HAL versions of the bus interfaces and a 500 Hz `flight_control` task whose jitter and execution time are measured
-- [ ] Phase 4: DroneCAN messages and payload release logic, tested on a PC over a simulated bus
-- [ ] Phase 5: PX4's EKF2 built on a PC and fed simulated sensor data with known ground truth; flash, RAM and CPU use measured for a Cortex-M4 build
-- [ ] Phase 6: STM32G474 and STM32G431 boards, with the drivers running on real sensors, DroneCAN between the two boards with bus fault tests, and microSD logging
-- [ ] Phase 7: PID loops and motor mixing, and a firmware bridge into gym-pybullet-drones; position hold and the mission state machine flying full deliveries in simulation, with the EKF in the loop
-- [ ] Phase 7b: Trajectory generation along the delivery route, the payload-release feedforward and the hover-thrust estimator; altitude change at release measured in simulation with and without the feedforward, across randomized vehicle parameters
-- [ ] Phase 8: DShot output and ExpressLRS link, PID tuning one axis at a time on a test rig, then first manual flights
-- [ ] Phase 9: EKF and position hold on real sensors, outdoor flights, MAVLink telemetry and the ground dashboard
-- [ ] Phase 9b: System identification from flight logs, replaying real flights in the simulator
-- [ ] Phase 10: Payload release and full delivery runs, with the altitude change at release compared against the simulator
-- [ ] Phase 11: Custom payload and flight PCBs
-- [ ] Phase 12: LTE link for flights beyond radio range
+  - [x] I2C and SPI bus interfaces, with simulated versions for the tests
+  - [x] MMC5983MA compass
+  - [x] LSM6DSV16X gyroscope and accelerometer
+  - [ ] BMP390 barometer
+  - [ ] MAX-M10S GPS receiver
+  - [ ] TFmini Plus rangefinder
+- [ ] Phase 3: PID loops, the quaternion attitude controller and X-quad motor mixing as a C++ library, with a closed-loop test against a simple rigid-body model of the quad
+- [ ] Phase 4: FreeRTOS on the NUCLEO-F401RE, with ST HAL versions of the bus interfaces and a 500 Hz `flight_control` task whose jitter and execution time are measured
+- [ ] Phase 5: DroneCAN messages and payload release logic, tested on a PC over a simulated bus
+- [ ] Phase 6: PX4's EKF2 built on a PC and fed simulated sensor data with known ground truth; flash, RAM and CPU use measured for a Cortex-M4 build
+- [ ] Phase 7: STM32G474 and STM32G431 boards, with the drivers running on real sensors, DroneCAN between the two boards with bus fault tests, and microSD logging
+- [ ] Phase 8: Firmware bridge into gym-pybullet-drones, with the controller gains tuned in simulation; position hold and the mission state machine flying full deliveries in simulation, with the EKF in the loop
+- [ ] Phase 8b: Trajectory generation along the delivery route, the payload-release feedforward and the hover-thrust estimator; altitude change at release measured in simulation with and without the feedforward, across randomized vehicle parameters
+- [ ] Phase 9: DShot output and ExpressLRS link, PID tuning one axis at a time on a test rig, then first manual flights
+- [ ] Phase 10: EKF and position hold on real sensors, outdoor flights, MAVLink telemetry and the ground dashboard
+- [ ] Phase 10b: System identification from flight logs, replaying real flights in the simulator
+- [ ] Phase 11: Payload release and full delivery runs, with the altitude change at release compared against the simulator
+- [ ] Phase 12: Custom payload and flight PCBs
+- [ ] Phase 13: LTE link for flights beyond radio range
